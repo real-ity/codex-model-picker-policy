@@ -40,7 +40,9 @@ and other models.
 is under 2,000 characters (Codex's own are over 15,000) receives the installed
 Codex's bundled prompt for the same tool setup: the highest-priority bundled
 picker model with the same `tool_mode` and `use_responses_lite`. Its "based on
-GPT-N" identity is removed. Models with full provider prompts are unchanged.
+GPT-N" identity is removed. If no bundled model has the same tool setup, the
+placeholder stays and `audit` reports it. Models with full provider prompts are
+unchanged.
 The generated file records the substitutions in `_model_picker.filled_prompts`.
 
 Codex accepts prompts only from a catalog, so a fixed catalog requires the
@@ -62,7 +64,8 @@ Verify what Codex loads without changing anything:
 - each listed model's prompt: same as or different from the installed bundle,
   an adapted bundled prompt, the provider's own, or a placeholder;
 - provider models whose `minimal_client_version` is newer than your Codex, and
-  whether the provider serves the same prompts for every `client_version`;
+  whether the provider returns the same prompts for an old `client_version` as for
+  yours;
 - for a managed pin, whether a fresh `refresh` would change it.
 
 It exits nonzero when it finds a problem.
@@ -265,8 +268,10 @@ systemctl --user enable --now codex-model-picker-policy-refresh.timer
 ```
 
 The service runs `refresh --no-daemon-restart` hourly, so it never restarts the
-app-server daemon under running sessions; new Codex processes read the updated
-file, and the daemon reads it on its next restart. Edit the service's `PATH` if
+app-server daemon under running sessions. `codex exec` reads the updated file on
+its next run. The TUI picker gets its model list from the daemon, so it changes
+when the daemon next restarts; run `codex app-server daemon restart` to apply it
+sooner. Edit the service's `PATH` if
 `codex` is installed somewhere else. Run `loginctl enable-linger` to refresh while
 logged out.
 

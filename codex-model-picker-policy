@@ -357,7 +357,7 @@ def models_url(base, query=None, exact=False):
         raise PolicyError('provider URL must be HTTP(S) without credentials, query, or fragment')
     path = parsed.path.rstrip('/')
     if exact:
-        path = path or '/'
+        path = parsed.path or '/'
     elif not path:
         path = '/v1/models'
     elif not path.endswith('/models'):
@@ -551,7 +551,7 @@ def fill_placeholder_prompts(catalog, bundled):
     for model in catalog['models']:
         if model.get('visibility') == 'hide' or len(base_prompt(model)) >= PLACEHOLDER_PROMPT_CHARS:
             continue
-        matching = [d for d in donors if tool_harness(d) == tool_harness(model)] or donors
+        matching = [d for d in donors if tool_harness(d) == tool_harness(model)]
         if not matching:
             continue
         donor = matching[0]
@@ -605,7 +605,11 @@ def audit(configuration, args):
         print('Catalog: Codex bundle only')
         problems.append('Codex does not load this provider\'s models; run install, or set model_catalog_url on the provider')
 
-    inventory = {entry['id'] for entry in inventory_entries(get_json(connection.url, connection.headers, connection.timeout))}
+    listing = get_json(connection.url, connection.headers, connection.timeout)
+    if isinstance(listing, dict) and 'models' in listing:  # A rich catalog served directly, as in discovery.
+        inventory = {model['slug'] for model in catalog_models(listing, 'provider catalog')}
+    else:
+        inventory = {entry['id'] for entry in inventory_entries(listing)}
     live = catalog_models(codex_catalog(configuration, args.timeout), 'Codex catalog')
     live_ids = {model['slug'] for model in live}
     missing, extra = sorted(inventory - live_ids), sorted(live_ids - inventory)
@@ -624,19 +628,27 @@ def audit(configuration, args):
         if too_new:
             problems.append(f'provider offers models that need a newer Codex than {version}: {json.dumps(too_new)}')
         # OpenAI's endpoint serves prompts for the requesting client; a fixed snapshot does not.
-        floor = get_json(with_client_version(connection.url, '0.1.0'), connection.headers, connection.timeout, optional=True)
+        try:
+            floor = get_json(with_client_version(connection.url, '0.1.0'), connection.headers, connection.timeout, optional=True)
+        except PolicyError:
+            floor = None  # Informational only.
         floor_models = floor.get('models') if isinstance(floor, dict) else None
         def prompts(models):
             return {m.get('slug'): base_prompt(m) for m in models if isinstance(m, dict)}
         if isinstance(floor_models, list) and prompts(floor_models) == prompts(rich_models):
-            print(f'Note: provider serves the same models and prompts for any client_version; '
-                  f'they are its own snapshot, not selected for Codex {version}')
+            print(f'Note: provider returned the same models and prompts for client_version 0.1.0 and {version}; '
+                  f'its prompts are not selected per Codex version')
 
     bundled_models = catalog_models(bundled_catalog(args.timeout), 'bundled catalog')
     bundled = {m['slug']: m for m in bundled_models}
     adapted = {}
     for donor in reversed(prompt_donors(bundled_models)):
         adapted[neutral_prompt(base_prompt(donor))] = donor['slug']
+    saved = load_catalog(configuration.catalog_path) if managed else {}
+    filled = saved.get(POLICY_METADATA, {}).get('filled_prompts') or {}
+    # A Codex upgrade changes the bundled prompts; a managed pin records which one it adapted.
+    saved_donor = {slug: f'{donor} from Codex {filled.get("codex_version")}'
+                   for donor, slugs in (filled.get('from') or {}).items() for slug in slugs}
     groups = {}
     for model in sorted(live, key=lambda m: m['slug']):
         slug, prompt = model['slug'], base_prompt(model)
@@ -646,8 +658,10 @@ def audit(configuration, args):
             group = 'PLACEHOLDER prompt'
         elif slug in bundled:
             group = 'same as installed Codex bundle' if prompt == base_prompt(bundled[slug]) else 'differs from installed Codex bundle'
+        elif slug in saved_donor:
+            group = f'adapted {saved_donor[slug]}'
         elif prompt in adapted:
-            group = f'Codex {adapted[prompt]} prompt, made model-neutral'
+            group = f'adapted {adapted[prompt]} from Codex {version}'
         else:
             group = 'provider prompt, not in bundle'
         groups.setdefault(group, []).append(slug)
@@ -664,7 +678,6 @@ def audit(configuration, args):
     if not_offered:
         print(f'Bundled but not offered by provider: {", ".join(json.dumps(s) for s in not_offered)}')
     if managed:
-        saved = load_catalog(configuration.catalog_path)
         args.exclude, args.source = picker_exclusions(saved), 'auto'
         if comparable(discover(configuration, args)) != comparable(saved):
             problems.append('managed catalog is out of date with the provider or the installed Codex; run refresh')
@@ -761,11 +774,9 @@ def parser():
             command.add_argument('--dry-run', action='store_true', help='preview factory models without writing files')
             continue
         if name == 'audit':
-            command.add_argument('--provider', help='provider ID in config.toml (defaults to the active provider)')
-            command.add_argument('--base-url', help='override the provider API base URL')
-            command.add_argument('--api-key-env', help='environment variable containing the provider API key')
+            # No connection overrides: the Codex subprocess must load the same provider as the comparison.
             command.add_argument('--timeout', type=float, default=60, help='per-request timeout in seconds (default: 60)')
-            command.set_defaults(source='auto')
+            command.set_defaults(source='auto', provider=None, base_url=None, api_key_env=None)
             continue
         command.add_argument('--source', choices=['auto', 'proxy', 'codex'], default='auto', help='auto uses the configured provider base_url, otherwise Codex')
         exclusions = command.add_mutually_exclusive_group()

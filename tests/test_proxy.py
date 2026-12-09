@@ -561,7 +561,7 @@ class ProxyTests(unittest.TestCase):
         self.assertIn('missing=["provider-only"]', result.stdout)
         self.assertIn('need a newer Codex than 0.175.0: ["coding-alias"]', result.stdout)
         self.assertIn('placeholder base prompt (30 chars)', result.stdout)
-        self.assertIn('serves the same models and prompts for any client_version', result.stdout)
+        self.assertIn('returned the same models and prompts for client_version 0.1.0 and 0.175.0', result.stdout)
         self.assertIn('audit found 4 problem(s)', result.stderr)
 
     def test_audit_flags_providers_codex_does_not_load(self):
@@ -612,11 +612,18 @@ class ProxyTests(unittest.TestCase):
         self.invoke('install', '--no-daemon-restart')
         result = self.invoke('audit')
         self.assertIn('Catalog: managed pin', result.stdout)
-        self.assertIn('Codex gpt-direct prompt, made model-neutral (2): "claude-opus-5-5", "glm-5.4"', result.stdout)
+        self.assertIn('adapted gpt-direct from Codex test (2): "claude-opus-5-5", "glm-5.4"', result.stdout)
         self.assertIn('Managed catalog: current', result.stdout)
         self.server.state['catalog']['models'][0]['context_window'] = 5
         result = self.invoke('audit', ok=False)
         self.assertIn('managed catalog is out of date', result.stdout)
+
+    def test_audit_reads_inventory_from_a_directly_served_rich_catalog(self):
+        models = [self.prompt_model('coding-alias')]
+        self.use_dynamic_discovery(models)
+        self.server.state['listing'] = {'models': copy.deepcopy(models)}
+        result = self.invoke('audit')
+        self.assertIn('Inventory: provider=1 Codex=1 (match)', result.stdout)
 
     def test_model_catalog_url_is_fetched_exactly(self):
         self.config.write_text(self.config.read_text().replace(
