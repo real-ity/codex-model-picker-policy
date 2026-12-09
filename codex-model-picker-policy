@@ -581,15 +581,16 @@ def codex_catalog(configuration, timeout):
         return parse_json(run_codex(['codex', 'debug', 'models'], home, timeout), 'Codex')
 
 
-def comparable(catalog):
-    return {m['slug']: m for m in catalog_models(catalog, 'catalog')}
+def render_catalog(catalog):
+    # generate/refresh skip unchanged files and audit reports staleness by this same text.
+    return json.dumps(catalog, indent=2) + '\n'
 
 
 def audit(configuration, args):
     """Read-only report: does the catalog Codex loads match the provider, with real prompts?"""
     connection = configuration.connection(args)
     if connection is None:
-        raise PolicyError('audit needs a custom provider endpoint; select one with --provider or --base-url')
+        raise PolicyError('audit needs a custom provider endpoint; configure one, or select it with -c model_provider=NAME')
     problems = []
     print(f'Provider: {connection.provider}')
     pin = configuration.values.get('model_catalog_json')
@@ -636,8 +637,7 @@ def audit(configuration, args):
         def prompts(models):
             return {m.get('slug'): base_prompt(m) for m in models if isinstance(m, dict)}
         if isinstance(floor_models, list) and prompts(floor_models) == prompts(rich_models):
-            print(f'Note: provider returned the same models and prompts for client_version 0.1.0 and {version}; '
-                  f'its prompts are not selected per Codex version')
+            print(f'Note: provider returned the same models and prompts for client_version 0.1.0 and {version}')
 
     bundled_models = catalog_models(bundled_catalog(args.timeout), 'bundled catalog')
     bundled = {m['slug']: m for m in bundled_models}
@@ -656,10 +656,10 @@ def audit(configuration, args):
             group = 'hidden from picker'
         elif len(prompt) < PLACEHOLDER_PROMPT_CHARS:
             group = 'PLACEHOLDER prompt'
-        elif slug in bundled:
-            group = 'same as installed Codex bundle' if prompt == base_prompt(bundled[slug]) else 'differs from installed Codex bundle'
         elif slug in saved_donor:
             group = f'adapted {saved_donor[slug]}'
+        elif slug in bundled:
+            group = 'same as installed Codex bundle' if prompt == base_prompt(bundled[slug]) else 'differs from installed Codex bundle'
         elif prompt in adapted:
             group = f'adapted {adapted[prompt]} from Codex {version}'
         else:
@@ -679,7 +679,7 @@ def audit(configuration, args):
         print(f'Bundled but not offered by provider: {", ".join(json.dumps(s) for s in not_offered)}')
     if managed:
         args.exclude, args.source = picker_exclusions(saved), 'auto'
-        if comparable(discover(configuration, args)) != comparable(saved):
+        if render_catalog(discover(configuration, args)) != configuration.catalog_path.read_text():
             problems.append('managed catalog is out of date with the provider or the installed Codex; run refresh')
         else:
             print('Managed catalog: current')
@@ -869,7 +869,7 @@ def main():
             return
         if args.command in ('install', 'reset') and read_config(config_path)[0] != text:
             raise PolicyError(f'configuration changed during discovery; rerun {args.command}')
-        rendered = json.dumps(catalog, indent=2) + '\n'
+        rendered = render_catalog(catalog)
         if args.command in ('generate', 'refresh') and catalog_path.exists() and catalog_path.read_text() == rendered:
             # Scheduled refreshes must not restart the daemon under running sessions for nothing.
             print(f'Catalog unchanged: {catalog_path}')
