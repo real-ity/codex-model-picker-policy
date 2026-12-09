@@ -502,5 +502,127 @@ class ProxyTests(unittest.TestCase):
         self.assertFalse(self.catalog.exists())
 
 
+    def use_dynamic_discovery(self, models):
+        """Codex refreshes from model_catalog_url and resolves `models` (written as its live catalog)."""
+        self.config.write_text(self.config.read_text().replace(
+            'wire_api = "responses"\n', f'wire_api = "responses"\nmodel_catalog_url = "{self.url}/v1/models"\n'))
+        live = Path(self.temp.name) / 'codex-live.json'
+        live.write_text(json.dumps({'models': models}))
+        self.env['CODEX_POLICY_LIVE_CATALOG'] = str(live)
+        self.server.state['listing'] = {'data': [{'id': m['slug']} for m in models]}
+        self.server.state['catalog'] = {'models': copy.deepcopy(models)}
+
+    def use_bundle(self, models):
+        bundle = Path(self.temp.name) / 'codex-bundle.json'
+        bundle.write_text(json.dumps({'models': models}))
+        self.env['CODEX_POLICY_BUNDLED_CATALOG'] = str(bundle)
+
+    def prompt_model(self, slug, prompt=None, visibility='list', **extra):
+        prompt = prompt or f'Full Codex instructions for {slug}. ' * 100
+        return {'slug': slug, 'visibility': visibility, 'base_instructions': prompt,
+                'model_messages': {'instructions_template': prompt, 'approvals': None}, **extra}
+
+    def stub_model(self, slug):
+        return {'slug': slug, 'visibility': 'list', 'tool_mode': 'direct', 'use_responses_lite': False,
+                'context_window': 1000000, 'base_instructions': 'You are Codex, a coding agent.',
+                'model_messages': {'instructions_template': 'You are Codex, a coding agent.', 'approvals': None}}
+
+    def realistic_bundle(self):
+        """A code-mode GPT prompt outranks the direct-tool prompt, as in Codex 0.175."""
+        code_mode = self.prompt_model('gpt-code-mode', 'You are Codex, an agent based on GPT-6. Code mode. ' * 60,
+                                      priority=1, tool_mode='code_mode_only', use_responses_lite=True)
+        direct = self.prompt_model('gpt-direct', 'You are Codex, a coding agent based on GPT-5. Direct tools. ' * 60,
+                                   priority=5)
+        hidden = self.prompt_model('gpt-hidden-direct', 'Hidden. ' * 400, visibility='hide', priority=0)
+        self.use_bundle([code_mode, direct, hidden])
+        return code_mode, direct
+
+    def test_audit_passes_when_dynamic_catalog_matches_provider_with_full_prompts(self):
+        self.use_dynamic_discovery([self.prompt_model('coding-alias'),
+                                    self.prompt_model('gpt-image-2', visibility='hide')])
+        before = sorted(self.home.iterdir())
+        result = self.invoke('audit')
+        self.assertIn('Catalog: dynamic', result.stdout)
+        self.assertIn('Inventory: provider=2 Codex=2 (match)', result.stdout)
+        self.assertIn('provider prompt, not in bundle (1): "coding-alias"', result.stdout)
+        self.assertIn('hidden from picker (1): "gpt-image-2"', result.stdout)
+        self.assertIn('Audit passed', result.stdout)
+        self.assertEqual(sorted(self.home.iterdir()), before)
+
+    def test_audit_reports_placeholder_prompts_pins_drift_and_too_new_models(self):
+        self.use_dynamic_discovery([self.prompt_model('coding-alias'), self.stub_model('vendor/GLM-5')])
+        self.server.state['listing']['data'].append({'id': 'provider-only'})
+        self.server.state['catalog']['models'][0]['minimal_client_version'] = '0.200.0'
+        self.env['CODEX_POLICY_VERSION'] = '0.175.0'
+        self.config.write_text('model_catalog_json = "/old/catalog.json"\n' + self.config.read_text())
+        result = self.invoke('audit', ok=False)
+        self.assertIn('PLACEHOLDER prompt (1): "vendor/GLM-5"', result.stdout)
+        self.assertIn('PROBLEM: an unmanaged model_catalog_json pin', result.stdout)
+        self.assertIn('missing=["provider-only"]', result.stdout)
+        self.assertIn('need a newer Codex than 0.175.0: ["coding-alias"]', result.stdout)
+        self.assertIn('placeholder base prompt (30 chars)', result.stdout)
+        self.assertIn('serves the same models and prompts for any client_version', result.stdout)
+        self.assertIn('audit found 4 problem(s)', result.stderr)
+
+    def test_audit_flags_providers_codex_does_not_load(self):
+        result = self.invoke('audit', ok=False)
+        self.assertIn('Catalog: Codex bundle only', result.stdout)
+        self.assertIn('set model_catalog_url on the provider', result.stdout)
+
+    def test_placeholder_prompts_get_the_bundled_prompt_for_their_tool_harness(self):
+        code_mode, direct = self.realistic_bundle()
+        gpt = self.prompt_model('gpt-code-mode', 'Provider GPT prompt. ' * 200, tool_mode='code_mode_only')
+        self.use_dynamic_discovery([gpt, self.stub_model('claude-opus-5-5'), self.stub_model('glm-5.4'), self.stub_model('gpt-image-9')])
+        self.server.state['listing']['data'].append({'id': 'unknown-model'})
+        result = self.invoke('generate')
+        catalog = json.loads(self.catalog.read_text())
+        models = {m['slug']: m for m in catalog['models']}
+        expected = direct['base_instructions'].replace(' based on GPT-5', '', 1)
+        self.assertTrue(expected.startswith('You are Codex, a coding agent. Direct tools.'))
+        for slug in ('claude-opus-5-5', 'glm-5.4', 'unknown-model'):
+            self.assertEqual(models[slug]['model_messages']['instructions_template'], expected, slug)
+            self.assertEqual(models[slug]['base_instructions'], expected, slug)
+        self.assertIsNone(models['claude-opus-5-5']['model_messages']['approvals'])
+        self.assertEqual(models['claude-opus-5-5']['context_window'], 1000000)
+        self.assertEqual(models['gpt-code-mode']['base_instructions'], gpt['base_instructions'])
+        self.assertEqual(models['gpt-image-9']['base_instructions'], 'You are Codex, a coding agent.')
+        self.assertEqual(catalog['_model_picker']['filled_prompts'],
+                         {'codex_version': 'test', 'from': {'gpt-direct': ['claude-opus-5-5', 'glm-5.4', 'unknown-model']}})
+        self.assertIn('3 models had placeholder prompts; using Codex test gpt-direct prompt', result.stdout)
+
+    def test_refresh_without_changes_leaves_catalog_and_daemon_alone(self):
+        self.realistic_bundle()
+        self.use_dynamic_discovery([self.stub_model('claude-opus-5-5')])
+        self.invoke('install', '--no-daemon-restart')
+        written = self.catalog.stat().st_mtime_ns
+        log = Path(self.temp.name) / 'daemon.log'
+        self.env.update(CODEX_POLICY_DAEMON_STATUS='running', CODEX_POLICY_DAEMON_LOG=str(log))
+        result = self.invoke('refresh')
+        self.assertIn('Catalog unchanged', result.stdout)
+        self.assertEqual(self.catalog.stat().st_mtime_ns, written)
+        self.assertFalse(log.exists())
+        self.server.state['listing']['data'].append({'id': 'new-model'})
+        self.invoke('refresh')
+        self.assertIn('new-model', self.catalog.read_text())
+        self.assertEqual(log.read_text(), 'restart\n')
+
+    def test_audit_accepts_current_managed_pin_and_detects_staleness(self):
+        self.realistic_bundle()
+        self.use_dynamic_discovery([self.stub_model('claude-opus-5-5'), self.stub_model('glm-5.4')])
+        self.invoke('install', '--no-daemon-restart')
+        result = self.invoke('audit')
+        self.assertIn('Catalog: managed pin', result.stdout)
+        self.assertIn('Codex gpt-direct prompt, made model-neutral (2): "claude-opus-5-5", "glm-5.4"', result.stdout)
+        self.assertIn('Managed catalog: current', result.stdout)
+        self.server.state['catalog']['models'][0]['context_window'] = 5
+        result = self.invoke('audit', ok=False)
+        self.assertIn('managed catalog is out of date', result.stdout)
+
+    def test_model_catalog_url_is_fetched_exactly(self):
+        self.config.write_text(self.config.read_text().replace(
+            'wire_api = "responses"\n', f'wire_api = "responses"\nmodel_catalog_url = "{self.url}/catalog/all"\n'))
+        self.invoke('generate')
+        self.assertEqual(self.server.state['requests'][0][0], '/catalog/all')
+
 if __name__ == '__main__':
     unittest.main()
