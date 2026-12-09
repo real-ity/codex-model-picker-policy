@@ -30,6 +30,12 @@ The provider inventory enriched with model metadata and picker visibility.
 A model whose full metadata is unavailable. Its catalog entry uses conservative
 compatibility defaults rather than another model's claimed capabilities.
 
+**Placeholder prompt**:
+A base prompt too short to be Codex instructions (under 2,000 characters), such as
+a proxy's one-line stub for non-OpenAI models. Codex has no fallback prompt, so the
+catalog replaces it with the installed Codex's bundled prompt for the same tool
+setup, with the GPT identity removed. Capabilities still come from the provider.
+
 **Picker exclusion**:
 A rule that hides a model from selection without removing it from the provider
 inventory. General suitability rules and personal preferences are distinct.

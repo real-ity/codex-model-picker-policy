@@ -15,6 +15,61 @@ No proxy-specific URL or token needs to be entered again.
 Requires **Python 3.11+** and a **Codex CLI supporting `debug models --bundled`**.
 No Python packages are required. Works on macOS, Linux, and WSL.
 
+## Provider catalogs and model prompts
+
+Codex sends each model the base prompt its catalog entry carries
+(`model_messages.instructions_template`, else `base_instructions`). It has no
+fallback: an entry with a one-line prompt gets only that line.
+
+Codex can load a custom provider's catalog itself. Give the provider a
+`model_catalog_url` and leave the `api_key_model_discovery` feature on (it is on
+by default):
+
+```toml
+[model_providers.cliproxyapi]
+base_url = "https://proxy.example/v1"
+model_catalog_url = "https://proxy.example/v1/models"
+```
+
+Without `model_catalog_url`, Codex shows only its bundled models. With it, Codex
+uses the provider's prompts as served. CLIProxyAPI, for example, serves full
+prompts for GPT models but a one-line placeholder for Claude, GLM, DeepSeek,
+and other models.
+
+`generate`, `refresh`, and `install` fix placeholders. A listed model whose prompt
+is under 2,000 characters (Codex's own are over 15,000) receives the installed
+Codex's bundled prompt for the same tool setup: the highest-priority bundled
+picker model with the same `tool_mode` and `use_responses_lite`. Its "based on
+GPT-N" identity is removed. If no bundled model has the same tool setup, the
+placeholder stays and `audit` reports it. Models with full provider prompts are
+unchanged.
+The generated file records the substitutions in `_model_picker.filled_prompts`.
+
+Codex accepts prompts only from a catalog, so a fixed catalog requires the
+`model_catalog_json` pin, which replaces dynamic loading. Keep the pin current with
+`refresh` on a schedule (see [Refresh automatically](#refresh-automatically)).
+`refresh` leaves the file and the app-server daemon untouched when nothing changed.
+
+Verify what Codex loads without changing anything:
+
+```sh
+./codex-model-picker-policy audit
+```
+
+`audit` runs the installed Codex in an isolated home and reports:
+
+- whether Codex loads a managed pin, an unmanaged pin, the dynamic catalog, or
+  only its bundle;
+- whether Codex's model IDs match the provider's `/models` inventory;
+- each listed model's prompt: same as or different from the installed bundle,
+  an adapted bundled prompt, the provider's own, or a placeholder;
+- provider models whose `minimal_client_version` is newer than your Codex, and
+  whether the provider returns the same prompts for an old `client_version` as for
+  yours;
+- for a managed pin, whether a fresh `refresh` would change it.
+
+It exits nonzero when it finds a problem.
+
 ## Use the generated catalog
 
 To generate the file and configure Codex to use it in one step:
@@ -145,8 +200,9 @@ authentication errors, network failures, and malformed rich responses remain
 errors. Rich-only IDs absent from the standard inventory are ignored. A stale or
 partial rich catalog does not remove extra IDs from the standard inventory.
 
-Generic entries use original generic coding instructions, text input, and no
-advertised reasoning choices or context limit unless the endpoint supplies them.
+Generic entries use text input and no advertised reasoning choices or context
+limit unless the endpoint supplies them. Their prompt is filled like any other
+placeholder prompt.
 They are identified in the generated file's `_model_picker.generic_models` field.
 Unknown context limits also mean no context-derived automatic compaction limit;
 set Codex's `model_context_window` to the provider's documented limit when known.
@@ -198,6 +254,26 @@ install -m 755 ./codex-model-picker-policy "$HOME/.local/bin/codex-model-picker-
 ```
 
 Make sure `~/.local/bin` is on `PATH`.
+
+## Refresh automatically
+
+On Linux with systemd, a user timer keeps a pinned catalog current with the
+provider and with Codex upgrades:
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp contrib/systemd/codex-model-picker-policy-refresh.* ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now codex-model-picker-policy-refresh.timer
+```
+
+The service runs `refresh --no-daemon-restart` hourly, so it never restarts the
+app-server daemon under running sessions. `codex exec` reads the updated file on
+its next run. The TUI picker gets its model list from the daemon, so it changes
+when the daemon next restarts; run `codex app-server daemon restart` to apply it
+sooner. Edit the service's `PATH` if
+`codex` is installed somewhere else. Run `loginctl enable-linger` to refresh while
+logged out.
 
 ## Tests
 

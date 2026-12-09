@@ -6,20 +6,26 @@ if [ "${1-}" = "debug" ] && [ "${2-}" = "models" ]; then
     printf '%s\n' 'fixture: CLI rejects catalog' >&2
     exit 65
   fi
-  if grep -E '^[[:space:]]*model_catalog_json[[:space:]]*=' "$CODEX_HOME/config.toml" >/dev/null 2>&1 &&
-    [ -f "$CODEX_HOME/model-catalog.json" ]; then
-    exec jq . "$CODEX_HOME/model-catalog.json"
+  pin=$(sed -n 's/^[[:space:]]*"\{0,1\}model_catalog_json"\{0,1\}[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$CODEX_HOME/config.toml" 2>/dev/null | head -n 1)
+  if [ -n "$pin" ] && [ -f "$pin" ]; then
+    exec jq . "$pin"
+  fi
+  if [ "${3-}" = "--bundled" ] && [ -n "${CODEX_POLICY_BUNDLED_CATALOG-}" ]; then
+    exec jq . "$CODEX_POLICY_BUNDLED_CATALOG"
   fi
   if [ "${CODEX_POLICY_REQUIRE_UNPINNED-}" = 1 ] &&
     grep -E '^[[:space:]]*model_catalog_json[[:space:]]*=' "$CODEX_HOME/config.toml" >/dev/null 2>&1; then
     printf '%s\n' 'fake codex received a still-pinned discovery config' >&2
     exit 65
   fi
+  if [ "${3-}" != "--bundled" ] && [ -n "${CODEX_POLICY_LIVE_CATALOG-}" ]; then
+    exec jq . "$CODEX_POLICY_LIVE_CATALOG"
+  fi
   exec jq . "$CODEX_POLICY_TEST_ROOT/tests/fixtures/live-catalog.json"
 fi
 
 if [ "${1-}" = "--version" ]; then
-  printf '%s\n' 'codex-cli test'
+  printf 'codex-cli %s\n' "${CODEX_POLICY_VERSION:-test}"
   exit 0
 fi
 
