@@ -757,13 +757,14 @@ def live(configuration, args):
     new_config = edit_pin(configuration.text, managed_only=True)
     write_backed_up(configuration.path, configuration.text, new_config)
     clear_model_cache(configuration.home)
-    remaining = tomllib.loads(new_config).get('model_catalog_json')
+    remaining, holder = tomllib.loads(new_config).get('model_catalog_json'), configuration.path
     if configuration.profile and remaining is None:
-        remaining = read_config(configuration.home / 'config.toml')[1].get('model_catalog_json')
+        holder = configuration.home / 'config.toml'
+        remaining = read_config(holder)[1].get('model_catalog_json')
     provider_id, _ = configuration.provider()
     if remaining is not None:
         print(f'model_catalog_json still points to {json.dumps(str(remaining))}. `live` removes only the line '
-              f'this tool wrote in {configuration.path.name}; remove that one yourself to read from the proxy.')
+              f'this tool wrote in {configuration.path.name}; remove the line in {holder.name} yourself to read from the proxy.')
     elif configuration.reads_live():
         print(f'Codex now reads the model list from provider {json.dumps(provider_id)}.')
     else:
