@@ -23,8 +23,10 @@ Every view starts with a `Mode:` line that says where Codex's list comes from:
 - **live**: Codex fetches the list from the provider's `model_catalog_url`.
 - **pinned**: Codex uses the proxy list that `pin` saved.
 - **factory**: Codex uses its built-in models, saved by `factory`.
-- **pinned elsewhere**: `model_catalog_json` points to a file this tool did not write.
-- **built-in**: the provider has no `model_catalog_url`, so Codex shows only its built-in models.
+- **pinned elsewhere**: `model_catalog_json` points to a file other than the one
+  `pin` and `factory` write.
+- **built-in**: Codex shows only its built-in models, because the provider has no
+  `model_catalog_url` or `api_key_model_discovery` is off.
 
 ## Read the list live from the proxy
 

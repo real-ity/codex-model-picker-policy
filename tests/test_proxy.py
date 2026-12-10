@@ -181,6 +181,7 @@ class ProxyTests(unittest.TestCase):
 
     def test_proxy_shows_the_provider_list_with_its_own_visibility(self):
         result = self.invoke('proxy')
+        self.assertTrue(result.stdout.startswith('Mode: built-in.'), result.stdout)
         self.assertIn('Provider: "proxy"', result.stdout)
         rows = {line.split()[0]: line.split()[1] for line in result.stdout.splitlines()
                 if line.split() and line.split()[0] in {m['slug'] for m in self.models}}
@@ -477,11 +478,17 @@ class ProxyTests(unittest.TestCase):
         before = self.config.read_bytes()
         result = self.invoke('live')
         self.assertEqual(self.config.read_bytes(), before)
-        self.assertIn('model_catalog_json still points to "/old/catalog.json"', result.stdout)
+        self.assertIn('model_catalog_json still points to "/old/catalog.json". `live` removes only', result.stdout)
 
     def test_live_without_model_catalog_url_explains_built_in_mode(self):
         result = self.invoke('live')
-        self.assertIn('has no model_catalog_url', result.stdout)
+        self.assertIn('provider "proxy" has no model_catalog_url', result.stdout)
+
+    def test_disabled_discovery_is_named_as_the_reason_for_built_in_mode(self):
+        self.use_dynamic_discovery([self.prompt_model('coding-alias')])
+        self.config.write_text(self.config.read_text() + '\n[features]\napi_key_model_discovery = false\n')
+        self.assertIn('because api_key_model_discovery is off', self.invoke('local').stdout)
+        self.assertIn('because api_key_model_discovery is off', self.invoke('live').stdout)
 
     # --- daemon --------------------------------------------------------------
 

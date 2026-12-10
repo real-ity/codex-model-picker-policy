@@ -135,6 +135,12 @@ class CodexConfiguration:
         discovery = not (isinstance(features, dict) and features.get('api_key_model_discovery') is False)
         return bool(provider.get('model_catalog_url')) and discovery
 
+    def why_built_in(self):
+        provider_id, provider = self.provider()
+        if provider.get('model_catalog_url'):
+            return 'api_key_model_discovery is off under [features]'
+        return f'provider {json.dumps(provider_id)} has no model_catalog_url'
+
     def connection(self, timeout):
         provider_id, provider = self.provider()
         base, catalog_url = provider.get('base_url'), provider.get('model_catalog_url')
@@ -631,8 +637,9 @@ def describe_mode(configuration):
         'pinned': f'Mode: pinned. Codex uses the proxy list saved by `pin` in {configuration.catalog_path}. '
                   'Run `pin` to update it or `live` to read from the proxy again.',
         'factory': 'Mode: factory. Codex uses its built-in models. Run `live` to read from the proxy again.',
-        'other': f'Mode: pinned elsewhere. model_catalog_json points to {json.dumps(str(pin))}, which this tool did not write.',
-        'built-in': f'Mode: built-in. Provider {provider} has no model_catalog_url, so Codex shows only its built-in models.',
+        'other': f'Mode: pinned elsewhere. model_catalog_json points to {json.dumps(str(pin))}, '
+                 f'not to {configuration.catalog_path}.',
+        'built-in': f'Mode: built-in. Codex shows only its built-in models because {configuration.why_built_in()}.',
     }[mode])
     return mode
 
@@ -652,6 +659,7 @@ def local_view(configuration, args):
 
 
 def proxy_view(configuration, args):
+    describe_mode(configuration)
     connection = configuration.connection(args.timeout)
     catalog, bare = provider_catalog(connection)
     print(f'Provider: {json.dumps(connection.provider)}\n')
@@ -664,9 +672,9 @@ def proxy_view(configuration, args):
 
 
 def diff_view(configuration, args):
-    describe_mode(configuration)
+    mode = describe_mode(configuration)
     local_catalog = codex_catalog(configuration, args.timeout)
-    filled = filled_slugs(load_catalog(configuration.catalog_path)) if configuration.mode() == 'pinned' else set()
+    filled = filled_slugs(load_catalog(configuration.catalog_path)) if mode == 'pinned' else set()
     local = {m['slug']: m for m in catalog_models(local_catalog, 'Codex catalog')}
     proxy_catalog, bare = provider_catalog(configuration.connection(args.timeout))
     proxy = {m['slug']: m for m in proxy_catalog['models']}
@@ -754,13 +762,12 @@ def live(configuration, args):
         remaining = read_config(configuration.home / 'config.toml')[1].get('model_catalog_json')
     provider_id, _ = configuration.provider()
     if remaining is not None:
-        print(f'model_catalog_json still points to {json.dumps(str(remaining))}, which this tool did not write. '
-              'Remove that line to read from the proxy.')
+        print(f'model_catalog_json still points to {json.dumps(str(remaining))}. `live` removes only the line '
+              f'this tool wrote in {configuration.path.name}; remove that one yourself to read from the proxy.')
     elif configuration.reads_live():
         print(f'Codex now reads the model list from provider {json.dumps(provider_id)}.')
     else:
-        print(f'Provider {json.dumps(provider_id)} has no model_catalog_url, so Codex shows only its built-in models. '
-              'Add model_catalog_url to that provider to read from the proxy.')
+        print(f'Codex shows only its built-in models because {configuration.why_built_in()}.')
     reload_picker(configuration.home, args.timeout, args.no_daemon_restart)
 
 
