@@ -50,7 +50,7 @@ class RealCodexTests(unittest.TestCase):
                                         capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, 'real Codex failed to load its bundled catalog')
                 bundled = json.loads(result.stdout)['models']
-                result = subprocess.run([str(SCRIPT), 'install'], cwd=directory, env=env,
+                result = subprocess.run([str(SCRIPT), 'pin', '--no-daemon-restart'], cwd=directory, env=env,
                                         capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 result = subprocess.run(['codex', 'debug', 'models'], cwd=directory, env=env,
@@ -68,7 +68,7 @@ class RealCodexTests(unittest.TestCase):
                 self.assertEqual(models['codex-auto-review']['visibility'], 'hide')
                 cache = home / 'models_cache.json'
                 cache.write_text(json.dumps({'models': list(models.values())}))
-                result = subprocess.run([str(SCRIPT), 'reset'], cwd=directory, env=env,
+                result = subprocess.run([str(SCRIPT), 'factory', '--no-daemon-restart'], cwd=directory, env=env,
                                         capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertFalse(cache.exists())
@@ -77,9 +77,10 @@ class RealCodexTests(unittest.TestCase):
                                         capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, 'real Codex failed to load the factory catalog')
                 self.assertEqual(json.loads(result.stdout)['models'], bundled)
-                result = subprocess.run([str(SCRIPT), 'check', '--live'], cwd=directory, env=env,
+                result = subprocess.run([str(SCRIPT), 'live', '--no-daemon-restart'], cwd=directory, env=env,
                                         capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn('model_catalog_json', config.read_text())
         finally:
             server.shutdown()
             server.server_close()

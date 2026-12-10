@@ -1,5 +1,16 @@
 #!/usr/bin/env python3
-"""Keep Codex's model picker aligned with its configured provider."""
+"""Show and switch the model list Codex uses: live from your proxy, pinned, or factory.
+
+Views (change nothing):
+  local    the models Codex loads now
+  proxy    the models your proxy advertises
+  diff     Codex, the proxy, and the built-in models side by side
+
+Switches (back up what they change):
+  pin      save the proxy's list with full prompts and make Codex use it
+  factory  make Codex use its built-in models
+  live     remove the saved list so Codex reads from the proxy again
+"""
 import argparse
 import copy
 from dataclasses import dataclass, field
@@ -30,11 +41,19 @@ MARKER = '# managed by codex-model-picker-policy'
 PIN = re.compile(r'^\s*(?:model_catalog_json|"model_catalog_json"|\'model_catalog_json\')\s*=')
 MAX_RESPONSE = 32 * 1024 * 1024
 POLICY_METADATA = '_model_picker'
+# Codex's own prompts are 15k+ characters; a short template means the provider sent a placeholder.
+PLACEHOLDER_PROMPT_CHARS = 2000
+# Standard /models entries can carry these; they fill gaps in richer metadata.
+INVENTORY_KEYS = ('display_name', 'description', 'context_window', 'input_modalities',
+                  'output_modalities', 'model_specialty', 'task', 'supported_reasoning_levels',
+                  'default_reasoning_level', 'supports_reasoning_summary_parameter')
 
 
 class PolicyError(Exception):
     pass
 
+
+# --- Codex configuration -----------------------------------------------------
 
 def read_config(path):
     text = path.read_text() if path.exists() else ''
@@ -54,8 +73,16 @@ def merge_config(base, overlay):
     return result
 
 
+@dataclass
+class Connection:
+    provider: str
+    url: str = field(repr=False)
+    headers: dict = field(repr=False)
+    timeout: float = 60
+
+
 class CodexConfiguration:
-    """Resolve one selected connection; keep configuration precedence in one place."""
+    """The selected Codex configuration: user config, then --profile, then -c overrides."""
 
     def __init__(self, home, args):
         self.home = home
@@ -88,10 +115,8 @@ class CodexConfiguration:
             self.catalog_overridden |= 'model_catalog_json' in parsed
         self.catalog_path = home / (f'model-catalog-{self.profile}.json' if self.profile else 'model-catalog.json')
 
-    def connection(self, args):
-        if args.source == 'codex':
-            return None
-        provider_id = args.provider or self.values.get('model_provider', 'openai')
+    def provider(self):
+        provider_id = self.values.get('model_provider', 'openai')
         providers = self.values.get('model_providers', {})
         if not isinstance(provider_id, str) or not isinstance(providers, dict):
             raise PolicyError('invalid model provider configuration')
@@ -101,31 +126,45 @@ class CodexConfiguration:
         if provider_id == 'openai':
             # The built-in provider's URL override is a root setting in Codex.
             provider = {'base_url': self.values.get('openai_base_url'), 'env_key': 'OPENAI_API_KEY'}
-        base = args.base_url or provider.get('base_url')
-        # Codex fetches this exact URL when api_key_model_discovery is on; without it,
-        # Codex shows only its bundled models.
-        catalog_url = None if args.base_url else provider.get('model_catalog_url')
+        return provider_id, provider
+
+    def reads_live(self):
+        """Codex fetches the provider's model_catalog_url itself unless api_key_model_discovery is off."""
+        _, provider = self.provider()
+        features = self.values.get('features', {})
+        discovery = not (isinstance(features, dict) and features.get('api_key_model_discovery') is False)
+        return bool(provider.get('model_catalog_url')) and discovery
+
+    def why_built_in(self):
+        provider_id, provider = self.provider()
+        if provider.get('model_catalog_url'):
+            return 'api_key_model_discovery is off under [features]'
+        return f'provider {json.dumps(provider_id)} has no model_catalog_url'
+
+    def connection(self, timeout):
+        provider_id, provider = self.provider()
+        base, catalog_url = provider.get('base_url'), provider.get('model_catalog_url')
         if catalog_url is not None and not isinstance(catalog_url, str):
             raise PolicyError('provider model_catalog_url must be a string')
         if not base and not catalog_url:
-            if provider_id == 'openai' and args.source == 'auto':
-                return None
-            raise PolicyError('selected provider has no base_url; configure it in Codex or supply --base-url')
-        features = self.values.get('features', {})
-        discovery = not (isinstance(features, dict) and features.get('api_key_model_discovery') is False)
+            raise PolicyError(f'provider {json.dumps(provider_id)} has no base_url or model_catalog_url; '
+                              'select a proxy provider with model_provider')
         url = models_url(catalog_url or base, provider.get('query_params', {}), exact=bool(catalog_url))
-        return Connection(provider_id, url, proxy_headers(provider, args), args.timeout,
-                          dynamic=bool(catalog_url) and discovery)
+        return Connection(provider_id, url, proxy_headers(provider), timeout)
 
-@dataclass
-class Connection:
-    provider: str
-    url: str = field(repr=False)
-    headers: dict = field(repr=False)
-    timeout: float = 30
-    # Codex itself refreshes this provider's catalog (model_catalog_url + api_key_model_discovery).
-    dynamic: bool = False
+    def mode(self):
+        """Where Codex's model list comes from: live, pinned, factory, other (a foreign pin), or built-in."""
+        pin = self.values.get('model_catalog_json')
+        if pin is not None:
+            path = (self.home / str(pin)).resolve()
+            if path == self.catalog_path and path.exists():
+                saved = load_catalog(path)
+                return 'factory' if saved.get(POLICY_METADATA, {}).get('source') == 'bundled' else 'pinned'
+            return 'other'
+        return 'live' if self.reads_live() else 'built-in'
 
+
+# --- Files and the app-server daemon -----------------------------------------
 
 def edit_pin(text, replacement=None, managed_only=False):
     """Preserve user formatting and verify that only the intended TOML key changed."""
@@ -169,12 +208,12 @@ def atomic_write(path, text):
             os.unlink(temporary)
 
 
-def write_config(path, old, new):
+def write_backed_up(path, old, new):
+    """Replace a file, keeping the previous version as <name>.bak.<time>.<pid>."""
     if old == new:
         return
     if path.exists():
-        backup = path.with_name(f'{path.name}.bak.{time.time_ns()}.{os.getpid()}')
-        atomic_write(backup, old)
+        atomic_write(path.with_name(f'{path.name}.bak.{time.time_ns()}.{os.getpid()}'), old)
     atomic_write(path, new)
 
 
@@ -182,8 +221,7 @@ def clear_model_cache(home):
     """Retire the shared model cache without losing the previous inventory."""
     cache = home / 'models_cache.json'
     if cache.exists() or cache.is_symlink():
-        backup = cache.with_name(f'{cache.name}.bak.{time.time_ns()}.{os.getpid()}')
-        cache.replace(backup)
+        cache.replace(cache.with_name(f'{cache.name}.bak.{time.time_ns()}.{os.getpid()}'))
 
 
 def daemon_restart(home, timeout):
@@ -203,10 +241,7 @@ def daemon_restart(home, timeout):
 
 def reload_picker(home, timeout, skip=False):
     """Reload the process that renders the picker; its model list outlives Codex restarts."""
-    if skip:
-        print('Restart Codex to reload the model picker.')
-        return
-    outcome = daemon_restart(home, timeout)
+    outcome = 'stopped' if skip else daemon_restart(home, timeout)
     if outcome == 'restarted':
         print('Restarted the local app-server daemon; the model picker is up to date.')
     elif outcome == 'stopped':
@@ -214,6 +249,8 @@ def reload_picker(home, timeout, skip=False):
     else:
         print('Could not restart the local app-server daemon; run `codex app-server daemon restart` to reload the model picker.', file=sys.stderr)
 
+
+# --- Catalogs ----------------------------------------------------------------
 
 def visibility(model, exclusions=()):
     slug = model['slug'].lower()
@@ -249,34 +286,14 @@ def catalog_models(catalog, label):
     return models
 
 
-def apply_policy(catalog, exclusions=()):
-    for model in catalog_models(catalog, 'discovered catalog'):
-        model['visibility'] = visibility(model, exclusions)
-    metadata = catalog.setdefault(POLICY_METADATA, {})
-    metadata['exclude'] = list(exclusions)
-    return catalog
-
-
 def picker_exclusions(catalog):
-    if not isinstance(catalog, dict):
-        raise PolicyError('invalid saved catalog')
-    metadata = catalog.get(POLICY_METADATA, {})
+    metadata = catalog.get(POLICY_METADATA, {}) if isinstance(catalog, dict) else None
     if not isinstance(metadata, dict):
         raise PolicyError('invalid saved picker policy metadata')
     exclusions = metadata.get('exclude', [])
     if not isinstance(exclusions, list) or any(not isinstance(pattern, str) for pattern in exclusions):
         raise PolicyError('invalid saved picker exclusions')
     return exclusions
-
-
-def validate(catalog, label):
-    models = catalog_models(catalog, label)
-    exclusions = picker_exclusions(catalog)
-    bundled = catalog.get(POLICY_METADATA, {}).get('source') == 'bundled'
-    if not bundled and any(m.get('visibility') != visibility(m, exclusions) for m in models):
-        raise PolicyError(f'{label} violates the visibility policy')
-    visible = sum(m['visibility'] == 'list' for m in models)
-    print(f'{label}: total={len(models)} visible={visible} hidden={len(models) - visible}')
 
 
 def parse_json(data, label):
@@ -286,235 +303,15 @@ def parse_json(data, label):
         raise PolicyError(f'{label}: invalid JSON response') from None
 
 
-def run_codex(arguments, home, timeout):
-    binary = arguments[0]
-    if not shutil.which(binary):
-        raise PolicyError('codex is required; install a CLI with the debug models command')
-    try:
-        result = subprocess.run(arguments, cwd=home, env={**os.environ, 'CODEX_HOME': str(home)},
-                                capture_output=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise PolicyError('Codex discovery timed out; adjust --timeout') from None
-    if result.returncode:
-        # CLI errors can include configuration values or response bodies.
-        raise PolicyError('Codex discovery failed; check CLI support for debug models and provider configuration')
-    return result.stdout
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def get_json(url, headers, timeout, optional=False):
-    try:
-        request = urllib.request.Request(url, headers=headers)
-        certificate = os.environ.get('CODEX_CA_CERTIFICATE') or os.environ.get('SSL_CERT_FILE')
-        context = ssl.create_default_context(cafile=certificate)
-        opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=context))
-        with opener.open(request, timeout=timeout) as response:
-            raw = response.read(MAX_RESPONSE + 1)
-    except urllib.error.HTTPError as error:
-        if optional and error.code in (400, 404, 405, 422, 501):
-            return None
-        hint = 'check the provider credentials' if error.code in (401, 403) else 'check the proxy URL and model endpoint'
-        raise PolicyError(f'proxy returned HTTP {error.code}; {hint}') from None
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.HTTPException):
-        raise PolicyError('proxy request failed; check connectivity, TLS, credentials, and --timeout') from None
-    if len(raw) > MAX_RESPONSE:
-        raise PolicyError('proxy model response exceeds 32 MiB')
-    return parse_json(raw, 'proxy')
-
-
-def proxy_headers(provider, args):
-    headers = {'Accept': 'application/json', 'User-Agent': 'codex-model-picker-policy'}
-    headers.update(provider.get('http_headers', {}))
-    for name, variable in provider.get('env_http_headers', {}).items():
-        value = os.environ.get(variable)
-        if value:
-            headers[name] = value
-    variable = args.api_key_env or provider.get('env_key')
-    token = os.environ.get(variable) if variable else provider.get('experimental_bearer_token')
-    if variable and not token:
-        raise PolicyError(f'API key environment variable is unset: {variable}')
-    if token:
-        headers = {k: v for k, v in headers.items() if k.lower() != 'authorization'}
-        headers['Authorization'] = f'Bearer {token}'
-    elif provider.get('auth') or provider.get('requires_openai_auth'):
-        raise PolicyError('this provider needs authentication; supply --api-key-env with a proxy API key')
-    if any(not isinstance(k, str) or not isinstance(v, str) or '\n' in v or '\r' in v for k, v in headers.items()):
-        raise PolicyError('invalid provider HTTP headers')
-    return headers
-
-
-def models_url(base, query=None, exact=False):
-    try:
-        parsed = urllib.parse.urlsplit(base)
-        valid = parsed.scheme in ('http', 'https') and parsed.hostname and parsed.port != 0
-    except ValueError:
-        valid = False
-    if not valid or parsed.username or parsed.password or parsed.query or parsed.fragment:
-        raise PolicyError('provider URL must be HTTP(S) without credentials, query, or fragment')
-    path = parsed.path.rstrip('/')
-    if exact:
-        path = parsed.path or '/'
-    elif not path:
-        path = '/v1/models'
-    elif not path.endswith('/models'):
-        path += '/models'
-    if query and (not isinstance(query, dict) or any(not isinstance(v, str) for v in query.values())):
-        raise PolicyError('provider query_params must map strings to strings')
-    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, urllib.parse.urlencode(query or {}), ''))
-
-
-def compare_ids(expected, actual, label):
-    missing = sorted(expected - actual)
-    extra = sorted(actual - expected)
-    if missing or extra:
-        # JSON escaping makes server-provided IDs safe to display in terminals.
-        raise PolicyError(f'{label}: model lists differ; missing={json.dumps(missing)} extra={json.dumps(extra)}')
-
-
-def toml_text(values):
-    """Serialize an isolated discovery config, keeping secrets out of argv."""
-    def encode(value):
-        if isinstance(value, str):
-            return json.dumps(value, ensure_ascii=False)
-        if isinstance(value, bool):
-            return 'true' if value else 'false'
-        if isinstance(value, (int, float)):
-            return str(value)
-        if isinstance(value, list):
-            return '[' + ', '.join(encode(item) for item in value) + ']'
-        if isinstance(value, dict):
-            return '{' + ', '.join(f'{json.dumps(key)} = {encode(item)}' for key, item in value.items()) + '}'
-        if hasattr(value, 'isoformat'):
-            return value.isoformat()
-        raise PolicyError('unsupported configuration value')
-    return ''.join(f'{json.dumps(key)} = {encode(value)}\n' for key, value in values.items())
-
-
-def generic_model(slug, priority):
-    """A valid Codex entry without another model's prompts or capabilities."""
-    return {
-        'slug': slug, 'display_name': slug,
-        'description': 'Custom provider model; capabilities not advertised.',
-        'base_instructions': 'You are a coding assistant. Use the provided tools to help with coding tasks.',
-        'supported_reasoning_levels': [], 'shell_type': 'default',
-        'visibility': 'list', 'supported_in_api': True, 'priority': priority,
-        'support_verbosity': False, 'truncation_policy': {'mode': 'tokens', 'limit': 10000},
-        'experimental_supported_tools': [], 'input_modalities': ['text'],
-        'supports_reasoning_summary_parameter': False, 'default_reasoning_summary': 'none',
-        'apply_patch_tool_type': None, 'supports_search_tool': False,
-        'use_responses_lite': False, 'tool_mode': 'direct',
-    }
-
-
-def inventory_entries(payload):
-    entries = payload.get('data') if isinstance(payload, dict) else None
-    if not isinstance(entries, list) or not entries:
-        raise PolicyError('provider /models: expected a nonempty data array')
-    if payload.get('has_more') or payload.get('next') or payload.get('next_page'):
-        raise PolicyError('provider returned a paginated model inventory; use an endpoint that lists all models')
-    if any(not isinstance(model, dict) or not valid_id(model.get('id')) for model in entries):
-        raise PolicyError('provider /models: invalid model ID')
-    if len({model['id'] for model in entries}) != len(entries):
-        raise PolicyError('provider /models: duplicate model IDs')
-    return entries
-
-
-class EndpointCatalog:
-    """One inventory, enriched by optional rich metadata or exact bundled matches."""
-
-    def __init__(self, connection):
-        self.connection = connection
-
-    def discover(self):
-        connection = self.connection
-        listing = get_json(connection.url, connection.headers, connection.timeout)
-        if isinstance(listing, dict) and 'models' in listing:
-            for model in catalog_models(listing, 'provider catalog'):
-                model['supported_in_api'] = True
-            return {**listing, POLICY_METADATA: {'generic_models': []}}
-        entries = inventory_entries(listing)
-        with tempfile.TemporaryDirectory(prefix='codex-model-picker-policy.') as directory:
-            home = Path(directory)
-            version = codex_version(connection.timeout)
-            rich = get_json(with_client_version(connection.url, version), connection.headers, connection.timeout, optional=True)
-            if rich is None:
-                rich = {}
-            elif isinstance(rich, dict) and 'data' in rich and 'models' not in rich:
-                inventory_entries(rich)  # Standard endpoints often ignore client_version.
-                rich = {}
-            else:
-                catalog_models(rich, 'provider rich catalog')
-            known = {model['slug']: model for model in rich.get('models', [])}
-            missing = {entry['id'] for entry in entries} - known.keys()
-            bundled = {}
-            if missing:
-                payload = parse_json(run_codex(['codex', 'debug', 'models', '--bundled'], home, connection.timeout), 'bundled catalog')
-                bundled = {model['slug']: model for model in catalog_models(payload, 'bundled catalog')}
-            models, generic = [], []
-            for priority, entry in enumerate(sorted(entries, key=lambda model: model['id'])):
-                slug = entry['id']
-                template = known.get(slug, bundled.get(slug))
-                if template is None:
-                    model = generic_model(slug, priority)
-                    generic.append(slug)
-                else:
-                    model = copy.deepcopy(template)
-                # Preserve richer metadata, filling gaps from the inventory. In particular,
-                # rich catalogs may omit output modalities needed to identify image aliases.
-                for key in ('display_name', 'description', 'context_window', 'input_modalities',
-                            'output_modalities', 'model_specialty', 'task', 'supported_reasoning_levels',
-                            'default_reasoning_level', 'supports_reasoning_summary_parameter'):
-                    if key in entry and (slug not in known or model.get(key) is None):
-                        model[key] = copy.deepcopy(entry[key])
-                model['supported_in_api'] = True
-                models.append(model)
-        return {**rich, 'models': models, POLICY_METADATA: {'generic_models': generic}}
-
-
-def codex_version(timeout):
-    with tempfile.TemporaryDirectory(prefix='codex-model-picker-policy.') as directory:
-        return run_codex(['codex', '--version'], Path(directory), timeout).decode().strip().split()[-1]
-
-
-def with_client_version(url, version):
-    parsed = urllib.parse.urlsplit(url)
-    query = dict(urllib.parse.parse_qsl(parsed.query))
-    query['client_version'] = version
-    return urllib.parse.urlunsplit(parsed._replace(query=urllib.parse.urlencode(query)))
-
-
-def unpinned_codex_catalog(configuration, timeout):
-    """What the installed Codex resolves for this configuration with no model_catalog_json pin."""
-    with tempfile.TemporaryDirectory(prefix='codex-model-picker-policy.') as directory:
-        home = Path(directory)
-        values = copy.deepcopy(configuration.values)
-        values.pop('model_catalog_json', None)
-        atomic_write(home / 'config.toml', toml_text(values))
-        if (configuration.home / 'auth.json').exists():
-            (home / 'auth.json').symlink_to(configuration.home / 'auth.json')
-        return parse_json(run_codex(['codex', 'debug', 'models'], home, timeout), 'Codex')
-
-
-def discover(configuration, args):
-    connection = configuration.connection(args)
-    if connection:
-        catalog = EndpointCatalog(connection).discover()
-    else:
-        catalog = unpinned_codex_catalog(configuration, args.timeout)
-        catalog[POLICY_METADATA] = {'generic_models': []}
-    apply_policy(catalog, args.exclude or [])
-    filled = fill_placeholder_prompts(catalog, catalog_models(bundled_catalog(args.timeout), 'bundled catalog'))
-    if filled:
-        catalog[POLICY_METADATA]['filled_prompts'] = {'codex_version': codex_version(args.timeout), 'from': filled}
+def load_catalog(path):
+    catalog = parse_json(path.read_bytes(), 'saved catalog')
+    if not isinstance(catalog, dict):
+        raise PolicyError('saved catalog: expected a JSON object')
     return catalog
 
 
-# Codex's own prompts are 15k+ characters; a short template means the provider sent a placeholder.
-PLACEHOLDER_PROMPT_CHARS = 2000
+def render_catalog(catalog):
+    return json.dumps(catalog, indent=2) + '\n'
 
 
 def base_prompt(model):
@@ -541,7 +338,7 @@ def prompt_donors(bundled):
 
 
 def fill_placeholder_prompts(catalog, bundled):
-    """Replace placeholder prompts with the installed Codex's prompt for the same tool harness.
+    """Replace placeholder prompts with the installed Codex's prompt for the same tool setup.
 
     Codex sends only what the catalog says (it has no fallback), so a provider's
     one-line placeholder would otherwise be the model's entire base prompt.
@@ -563,141 +360,79 @@ def fill_placeholder_prompts(catalog, bundled):
     return filled
 
 
-def version_tuple(text):
-    match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)', str(text or ''))
-    return tuple(int(part) for part in match.groups()) if match else None
+def generic_model(slug, priority):
+    """A valid Codex entry without another model's prompts or capabilities."""
+    return {
+        'slug': slug, 'display_name': slug,
+        'description': 'Custom provider model; capabilities not advertised.',
+        'base_instructions': 'You are a coding assistant. Use the provided tools to help with coding tasks.',
+        'supported_reasoning_levels': [], 'shell_type': 'default',
+        'visibility': 'list', 'supported_in_api': True, 'priority': priority,
+        'support_verbosity': False, 'truncation_policy': {'mode': 'tokens', 'limit': 10000},
+        'experimental_supported_tools': [], 'input_modalities': ['text'],
+        'supports_reasoning_summary_parameter': False, 'default_reasoning_summary': 'none',
+        'apply_patch_tool_type': None, 'supports_search_tool': False,
+        'use_responses_lite': False, 'tool_mode': 'direct',
+    }
+
+
+# --- Running Codex -----------------------------------------------------------
+
+def run_codex(arguments, home, timeout):
+    binary = arguments[0]
+    if not shutil.which(binary):
+        raise PolicyError('codex is required; install a CLI with the debug models command')
+    try:
+        result = subprocess.run(arguments, cwd=home, env={**os.environ, 'CODEX_HOME': str(home)},
+                                capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise PolicyError('Codex timed out; adjust --timeout') from None
+    if result.returncode:
+        # CLI errors can include configuration values or response bodies.
+        raise PolicyError('Codex failed; check CLI support for debug models and the provider configuration')
+    return result.stdout
+
+
+def codex_version(timeout):
+    with tempfile.TemporaryDirectory(prefix='codex-model-picker-policy.') as directory:
+        return run_codex(['codex', '--version'], Path(directory), timeout).decode().strip().split()[-1]
+
+
+def toml_text(values):
+    """Serialize an isolated config, keeping secrets out of argv."""
+    def encode(value):
+        if isinstance(value, str):
+            return json.dumps(value, ensure_ascii=False)
+        if isinstance(value, bool):
+            return 'true' if value else 'false'
+        if isinstance(value, (int, float)):
+            return str(value)
+        if isinstance(value, list):
+            return '[' + ', '.join(encode(item) for item in value) + ']'
+        if isinstance(value, dict):
+            return '{' + ', '.join(f'{json.dumps(key)} = {encode(item)}' for key, item in value.items()) + '}'
+        if hasattr(value, 'isoformat'):
+            return value.isoformat()
+        raise PolicyError('unsupported configuration value')
+    return ''.join(f'{json.dumps(key)} = {encode(value)}\n' for key, value in values.items())
 
 
 def codex_catalog(configuration, timeout):
-    """The catalog the installed Codex loads for this configuration, pin included."""
-    pin = configuration.values.get('model_catalog_json')
-    if pin is None:
-        return unpinned_codex_catalog(configuration, timeout)
+    """The catalog the installed Codex loads for this configuration, in a throwaway home."""
     with tempfile.TemporaryDirectory(prefix='codex-model-picker-policy.') as directory:
         home = Path(directory)
         values = copy.deepcopy(configuration.values)
-        values['model_catalog_json'] = str((configuration.home / str(pin)).resolve())
+        pin = values.get('model_catalog_json')
+        if pin is not None:
+            values['model_catalog_json'] = str((configuration.home / str(pin)).resolve())
         atomic_write(home / 'config.toml', toml_text(values))
+        if (configuration.home / 'auth.json').exists():
+            (home / 'auth.json').symlink_to(configuration.home / 'auth.json')
         return parse_json(run_codex(['codex', 'debug', 'models'], home, timeout), 'Codex')
 
 
-def render_catalog(catalog):
-    # generate/refresh skip unchanged files and audit reports staleness by this same text.
-    return json.dumps(catalog, indent=2) + '\n'
-
-
-def audit(configuration, args):
-    """Read-only report: does the catalog Codex loads match the provider, with real prompts?"""
-    connection = configuration.connection(args)
-    if connection is None:
-        raise PolicyError('audit needs a custom provider endpoint; configure one, or select it with -c model_provider=NAME')
-    problems = []
-    print(f'Provider: {connection.provider}')
-    pin = configuration.values.get('model_catalog_json')
-    managed = pin is not None and (configuration.home / str(pin)).resolve() == configuration.catalog_path
-    if managed:
-        print(f'Catalog: managed pin {json.dumps(str(configuration.catalog_path))} (kept current by refresh)')
-    elif pin is not None:
-        print(f'Catalog: unmanaged pin {json.dumps(str(pin))}')
-        problems.append('an unmanaged model_catalog_json pin replaces the provider catalog; run install or remove it')
-    elif connection.dynamic:
-        print('Catalog: dynamic (model_catalog_url + api_key_model_discovery)')
-    else:
-        print('Catalog: Codex bundle only')
-        problems.append('Codex does not load this provider\'s models; run install, or set model_catalog_url on the provider')
-
-    listing = get_json(connection.url, connection.headers, connection.timeout)
-    if isinstance(listing, dict) and 'models' in listing:  # A rich catalog served directly, as in discovery.
-        inventory = {model['slug'] for model in catalog_models(listing, 'provider catalog')}
-    else:
-        inventory = {entry['id'] for entry in inventory_entries(listing)}
-    live = catalog_models(codex_catalog(configuration, args.timeout), 'Codex catalog')
-    live_ids = {model['slug'] for model in live}
-    missing, extra = sorted(inventory - live_ids), sorted(live_ids - inventory)
-    print(f'Inventory: provider={len(inventory)} Codex={len(live_ids)}'
-          + (' (match)' if not (missing or extra) else ''))
-    if missing or extra:
-        problems.append(f'Codex catalog differs from provider inventory; missing={json.dumps(missing)} extra={json.dumps(extra)}')
-
-    version = codex_version(args.timeout)
-    rich = get_json(with_client_version(connection.url, version), connection.headers, connection.timeout, optional=True)
-    rich_models = rich.get('models') if isinstance(rich, dict) else None
-    if isinstance(rich_models, list) and rich_models:
-        installed = version_tuple(version)
-        too_new = sorted(m['slug'] for m in rich_models if isinstance(m, dict) and installed
-                         and (version_tuple(m.get('minimal_client_version')) or (0, 0, 0)) > installed)
-        if too_new:
-            problems.append(f'provider offers models that need a newer Codex than {version}: {json.dumps(too_new)}')
-        # OpenAI's endpoint serves prompts for the requesting client; a fixed snapshot does not.
-        try:
-            floor = get_json(with_client_version(connection.url, '0.1.0'), connection.headers, connection.timeout, optional=True)
-        except PolicyError:
-            floor = None  # Informational only.
-        floor_models = floor.get('models') if isinstance(floor, dict) else None
-        def prompts(models):
-            return {m.get('slug'): base_prompt(m) for m in models if isinstance(m, dict)}
-        if isinstance(floor_models, list) and prompts(floor_models) == prompts(rich_models):
-            print(f'Note: provider returned the same models and prompts for client_version 0.1.0 and {version}')
-
-    bundled_models = catalog_models(bundled_catalog(args.timeout), 'bundled catalog')
-    bundled = {m['slug']: m for m in bundled_models}
-    adapted = {}
-    for donor in reversed(prompt_donors(bundled_models)):
-        adapted[neutral_prompt(base_prompt(donor))] = donor['slug']
-    saved = load_catalog(configuration.catalog_path) if managed else {}
-    filled = saved.get(POLICY_METADATA, {}).get('filled_prompts') or {}
-    # A Codex upgrade changes the bundled prompts; a managed pin records which one it adapted.
-    saved_donor = {slug: f'{donor} from Codex {filled.get("codex_version")}'
-                   for donor, slugs in (filled.get('from') or {}).items() for slug in slugs}
-    groups = {}
-    for model in sorted(live, key=lambda m: m['slug']):
-        slug, prompt = model['slug'], base_prompt(model)
-        if model.get('visibility') == 'hide':
-            group = 'hidden from picker'
-        elif len(prompt) < PLACEHOLDER_PROMPT_CHARS:
-            group = 'PLACEHOLDER prompt'
-        elif slug in saved_donor:
-            group = f'adapted {saved_donor[slug]}'
-        elif slug in bundled:
-            group = 'same as installed Codex bundle' if prompt == base_prompt(bundled[slug]) else 'differs from installed Codex bundle'
-        elif prompt in adapted:
-            group = f'adapted {adapted[prompt]} from Codex {version}'
-        else:
-            group = 'provider prompt, not in bundle'
-        groups.setdefault(group, []).append(slug)
-    print(f'Base prompts (Codex {version}):')
-    for name, slugs in sorted(groups.items(), key=lambda item: item[0] == 'hidden from picker'):
-        print(f'  {name} ({len(slugs)}): {", ".join(json.dumps(s) for s in slugs)}')
-    placeholders = groups.get('PLACEHOLDER prompt', [])
-    if placeholders:
-        sizes = sorted({len(base_prompt(m)) for m in live if m['slug'] in placeholders})
-        fix = 'run refresh' if managed else 'run install'
-        problems.append(f'{len(placeholders)} listed models get a placeholder base prompt '
-                        f'({"/".join(map(str, sizes))} chars) instead of full Codex instructions; {fix}')
-    not_offered = sorted(set(bundled) - live_ids)
-    if not_offered:
-        print(f'Bundled but not offered by provider: {", ".join(json.dumps(s) for s in not_offered)}')
-    if managed:
-        args.exclude, args.source = picker_exclusions(saved), 'auto'
-        if render_catalog(discover(configuration, args)) != configuration.catalog_path.read_text():
-            problems.append('managed catalog is out of date with the provider or the installed Codex; run refresh')
-        else:
-            print('Managed catalog: current')
-    if problems:
-        for problem in problems:
-            print(f'PROBLEM: {problem}')
-        raise PolicyError(f'audit found {len(problems)} problem(s)')
-    print('Audit passed')
-
-
-def load_catalog(path):
-    if not path.exists():
-        raise PolicyError('no managed catalog; run generate or use list --live')
-    return parse_json(path.read_bytes(), 'managed catalog')
-
-
 def bundled_catalog(timeout):
-    """Load factory models without user configuration, cache, or provider refresh."""
+    """The models built into the installed Codex, without user configuration or cache."""
     with tempfile.TemporaryDirectory(prefix='codex-model-picker-policy.factory.') as directory:
         catalog = parse_json(run_codex(['codex', 'debug', 'models', '--bundled'], Path(directory), timeout), 'bundled catalog')
     catalog_models(catalog, 'bundled catalog')
@@ -705,189 +440,382 @@ def bundled_catalog(timeout):
     return catalog
 
 
-def verify_generated_catalog(catalog, timeout, binary='codex'):
-    """Have the installed CLI parse the file before replacing a working catalog."""
+def verify_catalog(catalog, timeout):
+    """Have the installed Codex load the file before it replaces a working catalog."""
     with tempfile.TemporaryDirectory(prefix='codex-model-picker-policy.verify.') as directory:
         home = Path(directory)
         path = home / 'model-catalog.json'
         atomic_write(path, json.dumps(catalog))
         atomic_write(home / 'config.toml', edit_pin('', path))
-        rendered = parse_json(run_codex([binary, 'debug', 'models'], home, timeout), 'Codex validation')
-        models = catalog_models(rendered, 'Codex validation')
-        compare_ids({m['slug'] for m in catalog['models']}, {m['slug'] for m in models}, 'Codex validation')
-        expected_visibility = {model['slug']: model['visibility'] for model in catalog['models']}
-        if any(m.get('visibility') != expected_visibility[m['slug']] for m in models):
-            raise PolicyError('Codex did not load the generated visibility policy')
+        loaded = catalog_models(parse_json(run_codex(['codex', 'debug', 'models'], home, timeout), 'Codex validation'), 'Codex validation')
+    expected = {m['slug']: m.get('visibility') for m in catalog['models']}
+    if {m['slug']: m.get('visibility') for m in loaded} != expected:
+        raise PolicyError('Codex did not load the catalog as written; nothing was changed')
 
 
-def check(configuration, path, args):
-    catalog = load_catalog(path)
-    validate(catalog, 'managed catalog')
-    pin = configuration.values.get('model_catalog_json')
-    if not isinstance(pin, str) or (configuration.home / pin).resolve() != path:
-        raise PolicyError('selected Codex configuration does not point to the managed catalog; run install with the same --profile')
-    expected = {m['slug'] for m in catalog['models']}
-    binaries = [('codex', 'codex CLI')]
-    if sys.platform == 'darwin':
-        for root in (Path('/Applications'), Path.home() / 'Applications'):
-            for pattern in ('*Codex*.app', '*ChatGPT*.app'):
-                for app in root.glob(pattern):
-                    binaries.extend((str(p), f'desktop app ({p})') for p in (app / 'Contents').rglob('codex') if p.is_file() and os.access(p, os.X_OK))
-    for binary, label in binaries:
-        verify_generated_catalog(catalog, args.timeout, binary)
-        print(f'{label}: catalog accepted; model IDs and visibility match')
-    if args.live:
-        bundled = catalog.get(POLICY_METADATA, {}).get('source') == 'bundled'
-        if bundled:
-            live = bundled_catalog(args.timeout)
-            label = 'managed catalog versus installed Codex bundle; run reset'
+# --- The provider endpoint ---------------------------------------------------
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def get_json(url, headers, timeout, optional=False):
+    try:
+        request = urllib.request.Request(url, headers=headers)
+        certificate = os.environ.get('CODEX_CA_CERTIFICATE') or os.environ.get('SSL_CERT_FILE')
+        context = ssl.create_default_context(cafile=certificate)
+        opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=context))
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read(MAX_RESPONSE + 1)
+    except urllib.error.HTTPError as error:
+        if optional and error.code in (400, 404, 405, 422, 501):
+            return None
+        hint = 'check the provider credentials' if error.code in (401, 403) else 'check the proxy URL and model endpoint'
+        raise PolicyError(f'proxy returned HTTP {error.code}; {hint}') from None
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.HTTPException):
+        raise PolicyError('proxy request failed; check connectivity, TLS, credentials, and --timeout') from None
+    if len(raw) > MAX_RESPONSE:
+        raise PolicyError('proxy model response exceeds 32 MiB')
+    return parse_json(raw, 'proxy')
+
+
+def proxy_headers(provider):
+    headers = {'Accept': 'application/json', 'User-Agent': 'codex-model-picker-policy'}
+    headers.update(provider.get('http_headers', {}))
+    for name, variable in provider.get('env_http_headers', {}).items():
+        value = os.environ.get(variable)
+        if value:
+            headers[name] = value
+    variable = provider.get('env_key')
+    token = os.environ.get(variable) if variable else provider.get('experimental_bearer_token')
+    if variable and not token:
+        raise PolicyError(f'API key environment variable is unset: {variable}')
+    if token:
+        headers = {k: v for k, v in headers.items() if k.lower() != 'authorization'}
+        headers['Authorization'] = f'Bearer {token}'
+    elif provider.get('auth') or provider.get('requires_openai_auth'):
+        raise PolicyError('this provider needs a proxy API key; set env_key or experimental_bearer_token on it')
+    if any(not isinstance(k, str) or not isinstance(v, str) or '\n' in v or '\r' in v for k, v in headers.items()):
+        raise PolicyError('invalid provider HTTP headers')
+    return headers
+
+
+def models_url(base, query=None, exact=False):
+    try:
+        parsed = urllib.parse.urlsplit(base)
+        valid = parsed.scheme in ('http', 'https') and parsed.hostname and parsed.port != 0
+    except ValueError:
+        valid = False
+    if not valid or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise PolicyError('provider URL must be HTTP(S) without credentials, query, or fragment')
+    path = parsed.path.rstrip('/')
+    if exact:
+        path = parsed.path or '/'
+    elif not path:
+        path = '/v1/models'
+    elif not path.endswith('/models'):
+        path += '/models'
+    if query and (not isinstance(query, dict) or any(not isinstance(v, str) for v in query.values())):
+        raise PolicyError('provider query_params must map strings to strings')
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, urllib.parse.urlencode(query or {}), ''))
+
+
+def with_client_version(url, version):
+    parsed = urllib.parse.urlsplit(url)
+    query = dict(urllib.parse.parse_qsl(parsed.query))
+    query['client_version'] = version
+    return urllib.parse.urlunsplit(parsed._replace(query=urllib.parse.urlencode(query)))
+
+
+def inventory_entries(payload):
+    entries = payload.get('data') if isinstance(payload, dict) else None
+    if not isinstance(entries, list) or not entries:
+        raise PolicyError('provider /models: expected a nonempty data array')
+    if payload.get('has_more') or payload.get('next') or payload.get('next_page'):
+        raise PolicyError('provider returned a paginated model inventory; use an endpoint that lists all models')
+    if any(not isinstance(model, dict) or not valid_id(model.get('id')) for model in entries):
+        raise PolicyError('provider /models: invalid model ID')
+    if len({model['id'] for model in entries}) != len(entries):
+        raise PolicyError('provider /models: duplicate model IDs')
+    return entries
+
+
+def provider_catalog(connection):
+    """The provider's models as served, sorted by ID, and the IDs that came without Codex metadata.
+
+    The standard /models inventory decides membership. Codex metadata, when the
+    provider offers it for ?client_version=..., describes the matching IDs.
+    """
+    listing = get_json(connection.url, connection.headers, connection.timeout)
+    if isinstance(listing, dict) and 'models' in listing:
+        catalog_models(listing, 'provider catalog')
+        return listing, set()
+    entries = inventory_entries(listing)
+    rich = get_json(with_client_version(connection.url, codex_version(connection.timeout)),
+                    connection.headers, connection.timeout, optional=True)
+    if rich is None:
+        rich = {}
+    elif isinstance(rich, dict) and 'data' in rich and 'models' not in rich:
+        inventory_entries(rich)  # Standard endpoints often ignore client_version.
+        rich = {}
+    else:
+        catalog_models(rich, 'provider rich catalog')
+    known = {model['slug']: model for model in rich.get('models', [])}
+    models, bare = [], set()
+    for entry in sorted(entries, key=lambda model: model['id']):
+        slug = entry['id']
+        if slug in known:
+            model = copy.deepcopy(known[slug])
+            # Rich catalogs may omit, for example, the output modalities that mark image aliases.
+            for key in INVENTORY_KEYS:
+                if key in entry and model.get(key) is None:
+                    model[key] = copy.deepcopy(entry[key])
         else:
-            if args.exclude is None:
-                args.exclude = picker_exclusions(catalog)
-            live = discover(configuration, args)
-            label = 'managed catalog versus live provider; run generate or refresh'
-        compare_ids({m['slug'] for m in live['models']}, expected, label)
-        live_visibility = {m['slug']: m['visibility'] for m in live['models']}
-        if any(m['visibility'] != live_visibility[m['slug']] for m in catalog['models']):
-            raise PolicyError(f'picker visibility changed; run {"reset" if bundled else "generate or refresh"}')
-        print(f'{"Installed Codex bundle" if bundled else "Live provider"}: model IDs and visibility match')
+            model = {'slug': slug, **{key: copy.deepcopy(entry[key]) for key in INVENTORY_KEYS if key in entry}}
+            bare.add(slug)
+        models.append(model)
+    return {**rich, 'models': models}, bare
+
+
+def pinnable_catalog(connection, timeout, exclusions):
+    """The provider's list made complete for Codex: metadata, picker visibility, and full prompts."""
+    catalog, bare = provider_catalog(connection)
+    bundled = catalog_models(bundled_catalog(timeout), 'bundled catalog')
+    by_slug = {model['slug']: model for model in bundled}
+    models, generic = [], []
+    for priority, model in enumerate(catalog['models']):
+        slug = model['slug']
+        if slug in bare:
+            # Exact bundled IDs only; a new model gets conservative defaults, not a lookalike's.
+            template = by_slug.get(slug)
+            if template is None:
+                generic.append(slug)
+            complete = copy.deepcopy(template) if template else generic_model(slug, priority)
+            complete.update(model)
+            model = complete
+        model['supported_in_api'] = True
+        model['visibility'] = visibility(model, exclusions)
+        models.append(model)
+    catalog = {**catalog, 'models': models}
+    catalog[POLICY_METADATA] = {'source': 'proxy', 'exclude': list(exclusions), 'generic_models': generic}
+    filled = fill_placeholder_prompts(catalog, bundled)
+    if filled:
+        catalog[POLICY_METADATA]['filled_prompts'] = {'codex_version': codex_version(timeout), 'from': filled}
+    return catalog
+
+
+# --- Output ------------------------------------------------------------------
+
+def print_table(header, rows):
+    widths = [max(len(str(row[i])) for row in [header, *rows]) for i in range(len(header))]
+    for row in [header, *rows]:
+        print('  '.join(str(cell).ljust(width) for cell, width in zip(row, widths)).rstrip())
+
+
+def prompt_label(model, filled=frozenset()):
+    if model.get('visibility') == 'hide':
+        return '-'
+    if model['slug'] in filled:
+        return 'filled'
+    length = len(base_prompt(model))
+    return 'full' if length >= PLACEHOLDER_PROMPT_CHARS else f'short ({length} chars)'
+
+
+def filled_slugs(catalog):
+    filled = catalog.get(POLICY_METADATA, {}).get('filled_prompts') or {}
+    return {slug for slugs in (filled.get('from') or {}).values() for slug in slugs}
+
+
+def describe_mode(configuration):
+    mode = configuration.mode()
+    provider_id, _ = configuration.provider()
+    provider = json.dumps(provider_id)
+    pin = configuration.values.get('model_catalog_json')
+    print({
+        'live': f'Mode: live. Codex reads the model list from provider {provider} (model_catalog_url).',
+        'pinned': f'Mode: pinned. Codex uses the proxy list saved by `pin` in {configuration.catalog_path}. '
+                  'Run `pin` to update it or `live` to read from the proxy again.',
+        'factory': 'Mode: factory. Codex uses its built-in models. Run `live` to read from the proxy again.',
+        'other': f'Mode: pinned elsewhere. model_catalog_json points to {json.dumps(str(pin))}, '
+                 f'not to {configuration.catalog_path}.',
+        'built-in': f'Mode: built-in. Codex shows only its built-in models because {configuration.why_built_in()}.',
+    }[mode])
+    return mode
+
+
+def local_view(configuration, args):
+    mode = describe_mode(configuration)
+    filled = filled_slugs(load_catalog(configuration.catalog_path)) if mode == 'pinned' else set()
+    models = sorted(catalog_models(codex_catalog(configuration, args.timeout), 'Codex catalog'), key=lambda m: m['slug'])
+    print()
+    print_table(('MODEL', 'PICKER', 'PROMPT'), [(m['slug'], m.get('visibility', '?'), prompt_label(m, filled)) for m in models])
+    listed = [m for m in models if m.get('visibility') == 'list']
+    short = [m for m in listed if prompt_label(m, filled).startswith('short')]
+    print(f'\n{len(listed)} in the picker, {len(models) - len(listed)} hidden.')
+    if short:
+        print(f'{len(short)} picker models get only a short placeholder prompt. '
+              'Run `pin` to give them full Codex prompts.')
+
+
+def proxy_view(configuration, args):
+    describe_mode(configuration)
+    connection = configuration.connection(args.timeout)
+    catalog, bare = provider_catalog(connection)
+    print(f'Provider: {json.dumps(connection.provider)}\n')
+    rows = [(m['slug'], '?' if m['slug'] in bare else m.get('visibility', '?'),
+             '-' if m['slug'] in bare else prompt_label(m)) for m in sorted(catalog['models'], key=lambda m: m['slug'])]
+    print_table(('MODEL', 'PICKER', 'PROMPT'), rows)
+    print(f'\n{len(rows)} models advertised.')
+    if bare:
+        print(f'{len(bare)} have no Codex metadata; `pin` fills it from the built-in list or safe defaults.')
+
+
+def diff_view(configuration, args):
+    mode = describe_mode(configuration)
+    local_catalog = codex_catalog(configuration, args.timeout)
+    filled = filled_slugs(load_catalog(configuration.catalog_path)) if mode == 'pinned' else set()
+    local = {m['slug']: m for m in catalog_models(local_catalog, 'Codex catalog')}
+    proxy_catalog, bare = provider_catalog(configuration.connection(args.timeout))
+    proxy = {m['slug']: m for m in proxy_catalog['models']}
+    factory = {m['slug']: m for m in catalog_models(bundled_catalog(args.timeout), 'bundled catalog')}
+
+    def cell(models, slug):
+        if slug not in models:
+            return '-'
+        return 'yes' if models is proxy and slug in bare else models[slug].get('visibility', '?')
+
+    rows = [(slug, cell(local, slug), cell(proxy, slug), cell(factory, slug),
+             prompt_label(local[slug], filled) if slug in local else '-')
+            for slug in sorted(set(local) | set(proxy) | set(factory))]
+    print()
+    print_table(('MODEL', 'CODEX', 'PROXY', 'FACTORY', 'PROMPT'), rows)
+    print(f'\nIn the proxy, not loaded by Codex: {len(set(proxy) - set(local))}')
+    print(f'Loaded by Codex, not in the proxy: {len(set(local) - set(proxy))}')
+    print(f'Built into Codex, not in the proxy: {len(set(factory) - set(proxy))}')
+    short = [row for row in rows if row[1] == 'list' and row[4].startswith('short')]
+    if short:
+        print(f'Picker models with a short placeholder prompt: {len(short)}. Run `pin` to give them full Codex prompts.')
+
+
+# --- Switches ----------------------------------------------------------------
+
+def refuse_launch_override(configuration):
+    if configuration.catalog_overridden:
+        raise PolicyError('a -c model_catalog_json override would hide this change; remove that override')
+
+
+def switch_to(configuration, args, catalog):
+    """Pin `catalog`: verify it, write it and the config pin with backups, then reload the picker."""
+    text, path = configuration.text, configuration.catalog_path
+    new_config = edit_pin(text, path)
+    verify_catalog(catalog, args.timeout)
+    models = catalog_models(catalog, 'new catalog')
+    listed = sum(m.get('visibility') == 'list' for m in models)
+    print(f'New list: {listed} in the picker, {len(models) - listed} hidden.')
+    metadata = catalog.get(POLICY_METADATA, {})
+    if metadata.get('generic_models'):
+        print(f'{len(metadata["generic_models"])} models use safe defaults; their context and reasoning limits are unknown.')
+    for donor, slugs in (metadata.get('filled_prompts') or {}).get('from', {}).items():
+        print(f'{len(slugs)} models had a placeholder prompt; they now use the {donor} prompt from Codex {metadata["filled_prompts"]["codex_version"]}.')
+    if args.dry_run:
+        current = {m['slug'] for m in catalog_models(codex_catalog(configuration, args.timeout), 'Codex catalog')}
+        new = {m['slug'] for m in models}
+        print(f'Added: {json.dumps(sorted(new - current))}\nRemoved: {json.dumps(sorted(current - new))}')
+        print('Dry run: no files changed.')
+        return
+    if read_config(configuration.path)[0] != text:
+        raise PolicyError(f'configuration changed while this ran; run {args.command} again')
+    rendered = render_catalog(catalog)
+    old = path.read_text() if path.exists() else ''
+    if new_config == text and old == rendered:
+        print(f'Already up to date: {path}')
+        return
+    write_backed_up(path, old, rendered)
+    write_backed_up(configuration.path, text, new_config)
+    clear_model_cache(configuration.home)
+    print(f'Codex now uses {path}')
+    reload_picker(configuration.home, args.timeout, args.no_daemon_restart)
+
+
+def pin(configuration, args):
+    refuse_launch_override(configuration)
+    exclusions = args.exclude
+    if exclusions is None:
+        saved = configuration.catalog_path
+        exclusions = [] if args.clear_exclusions or not saved.exists() else picker_exclusions(load_catalog(saved))
+    switch_to(configuration, args, pinnable_catalog(configuration.connection(args.timeout), args.timeout, exclusions))
+
+
+def factory(configuration, args):
+    refuse_launch_override(configuration)
+    switch_to(configuration, args, bundled_catalog(args.timeout))
+
+
+def live(configuration, args):
+    refuse_launch_override(configuration)
+    new_config = edit_pin(configuration.text, managed_only=True)
+    write_backed_up(configuration.path, configuration.text, new_config)
+    clear_model_cache(configuration.home)
+    remaining, holder = tomllib.loads(new_config).get('model_catalog_json'), configuration.path
+    if configuration.profile and remaining is None:
+        holder = configuration.home / 'config.toml'
+        remaining = read_config(holder)[1].get('model_catalog_json')
+    provider_id, _ = configuration.provider()
+    if remaining is not None:
+        print(f'model_catalog_json still points to {json.dumps(str(remaining))}. `live` removes only the line '
+              f'this tool wrote in {configuration.path.name}; remove the line in {holder.name} yourself to read from the proxy.')
+    elif configuration.reads_live():
+        print(f'Codex now reads the model list from provider {json.dumps(provider_id)}.')
+    else:
+        print(f'Codex shows only its built-in models because {configuration.why_built_in()}.')
+    reload_picker(configuration.home, args.timeout, args.no_daemon_restart)
+
+
+# --- Command line ------------------------------------------------------------
+
+COMMANDS = {
+    'local': (local_view, 'show the models Codex loads now'),
+    'proxy': (proxy_view, 'show the models your proxy advertises'),
+    'diff': (diff_view, 'compare Codex, the proxy, and the built-in models'),
+    'pin': (pin, "save the proxy's list with full prompts and make Codex use it"),
+    'factory': (factory, 'make Codex use its built-in models'),
+    'live': (live, 'remove the saved list so Codex reads from the proxy again'),
+}
 
 
 def parser():
-    result = argparse.ArgumentParser(description=__doc__)
-    commands = result.add_subparsers(dest='command', required=True)
-    for name, help_text in [('generate', 'fetch proxy models and write a catalog file'),
-                            ('install', 'generate a catalog and configure Codex'), ('refresh', 'alias for generate'),
-                            ('reset', 'restore the bundled Codex model list; keep the provider'),
-                            ('list', 'show saved models (or --live)'), ('check', 'verify policy and Codex catalog'),
-                            ('audit', 'verify Codex\'s dynamic catalog and per-model prompts against the provider'),
-                            ('remove', 'remove the managed config entry and clear the model cache')]:
-        command = commands.add_parser(name, help=help_text)
-        command.add_argument('-p', '--profile', help='Codex profile file: $CODEX_HOME/NAME.config.toml')
-        command.add_argument('-c', '--config', action='append', default=[], help='Codex key=value override; repeat the overrides used to launch Codex')
-        if name not in ('list', 'check'):
-            command.add_argument('--no-daemon-restart', action='store_true', help='do not restart a running app-server daemon after changing the catalog')
-        if name == 'remove':
-            continue
-        if name == 'reset':
-            command.add_argument('--timeout', type=float, default=30, help='Codex validation timeout in seconds (default: 30)')
-            command.add_argument('--dry-run', action='store_true', help='preview factory models without writing files')
-            continue
-        if name == 'audit':
-            # No connection overrides: the Codex subprocess must load the same provider as the comparison.
-            command.add_argument('--timeout', type=float, default=60, help='per-request timeout in seconds (default: 60)')
-            command.set_defaults(source='auto', provider=None, base_url=None, api_key_env=None)
-            continue
-        command.add_argument('--source', choices=['auto', 'proxy', 'codex'], default='auto', help='auto uses the configured provider base_url, otherwise Codex')
-        exclusions = command.add_mutually_exclusive_group()
-        exclusions.add_argument('--exclude', action='append', help='replace saved exclusions with these case-insensitive globs; repeat as needed')
-        exclusions.add_argument('--clear-exclusions', action='store_true', help='clear saved personal exclusions; retain general suitability filtering')
-        command.add_argument('--provider', help='provider ID in config.toml (defaults to the active provider)')
-        command.add_argument('--base-url', help='override the proxy API base URL, e.g. http://localhost:8317/v1')
-        command.add_argument('--api-key-env', help='environment variable containing the proxy API key')
-        command.add_argument('--timeout', type=float, default=30, help='per-request timeout in seconds (default: 30)')
-        if name in ('generate', 'install', 'refresh'):
-            command.add_argument('--dry-run', action='store_true', help='discover and summarize changes without writing files')
-        if name in ('generate', 'refresh'):
-            command.add_argument('--output', type=Path, help='destination (default: $CODEX_HOME/model-catalog.json)')
-        if name in ('list', 'check'):
-            command.add_argument('--live', action='store_true', help='query the live provider')
-        if name == 'list':
-            command.add_argument('--json', action='store_true', help='print the complete catalog as JSON')
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('-p', '--profile', help='Codex profile file: $CODEX_HOME/NAME.config.toml')
+    common.add_argument('-c', '--config', action='append', default=[], metavar='KEY=VALUE',
+                        help='Codex config override; repeat the overrides you launch Codex with')
+    common.add_argument('--timeout', type=float, default=60, help='seconds per request or Codex run (default: 60)')
+    result = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = result.add_subparsers(dest='command', required=True, metavar='COMMAND')
+    for name, (_, help_text) in COMMANDS.items():
+        command = commands.add_parser(name, parents=[common], help=help_text, description=help_text)
+        if name in ('pin', 'factory', 'live'):
+            command.add_argument('--no-daemon-restart', action='store_true',
+                                 help='do not restart a running app-server daemon')
+        if name in ('pin', 'factory'):
+            command.add_argument('--dry-run', action='store_true', help='show what would change without writing files')
+        if name == 'pin':
+            exclusions = command.add_mutually_exclusive_group()
+            exclusions.add_argument('--exclude', action='append', metavar='GLOB',
+                                    help='hide matching models (case-insensitive); replaces the saved patterns')
+            exclusions.add_argument('--clear-exclusions', action='store_true', help='forget the saved --exclude patterns')
     return result
 
 
 def main():
     arguments = sys.argv[1:]
-    if not arguments or arguments[0] not in ('generate', 'refresh', 'install', 'reset', 'list', 'check', 'audit', 'remove', '-h', '--help'):
-        arguments.insert(0, 'generate')
+    if not arguments or (arguments[0].startswith('-') and arguments[0] not in ('-h', '--help')):
+        arguments.insert(0, 'local')
     args = parser().parse_args(arguments)
-    if hasattr(args, 'timeout') and (not math.isfinite(args.timeout) or args.timeout <= 0):
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
         raise PolicyError('--timeout must be a positive finite number')
-    if getattr(args, 'source', None) == 'codex' and any((args.provider, args.base_url, args.api_key_env)):
-        raise PolicyError('--source codex cannot be combined with proxy overrides')
     home = Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex'))).expanduser().resolve()
-    configuration = CodexConfiguration(home, args)
-    config_path, catalog_path = configuration.path, configuration.catalog_path
-    text, config = configuration.text, configuration.values
-    if getattr(args, 'output', None):
-        catalog_path = args.output.expanduser().resolve()
-    if catalog_path in (config_path.resolve(), (home / 'config.toml').resolve(), (home / 'auth.json').resolve()) or catalog_path in home.glob('*.config.toml'):
-        raise PolicyError('--output cannot overwrite Codex configuration or credentials')
-    if hasattr(args, 'exclude') and args.exclude is None:
-        args.exclude = [] if args.clear_exclusions or not catalog_path.exists() else picker_exclusions(load_catalog(catalog_path))
-    if args.command in ('install', 'reset', 'remove') and configuration.catalog_overridden:
-        override = config.get('model_catalog_json')
-        if args.command == 'remove' or not isinstance(override, str) or (home / override).resolve() != catalog_path:
-            raise PolicyError('model_catalog_json launch override conflicts with the installation; remove that --config override')
-    if args.command == 'remove':
-        new_config = edit_pin(text, managed_only=True)
-        write_config(config_path, text, new_config)
-        clear_model_cache(home)
-        print(f'Removed managed override (if present); cleared model cache; retained catalog: {catalog_path}')
-        remaining = tomllib.loads(new_config).get('model_catalog_json')
-        if args.profile and remaining is None:
-            remaining = read_config(home / 'config.toml')[1].get('model_catalog_json')
-        if remaining is not None:
-            print('An unmanaged or inherited model_catalog_json setting still selects a custom catalog.')
-        reload_picker(home, getattr(args, 'timeout', 30), args.no_daemon_restart)
-        print('The selected provider can advertise its models again.')
-        print('Use reset to restore the bundled Codex model list while keeping your provider.')
-    elif args.command == 'audit':
-        audit(configuration, args)
-    elif args.command == 'check':
-        check(configuration, catalog_path, args)
-    elif args.command == 'list':
-        catalog = discover(configuration, args) if args.live else load_catalog(catalog_path)
-        models = catalog_models(catalog, 'model catalog')
-        if args.json:
-            print(json.dumps(catalog, indent=2))
-        else:
-            for model in models:
-                print(f'{model.get("visibility", "unknown"):4}  {model["slug"]}')
-    else:
-        factory = args.command == 'reset'
-        new_config = edit_pin(text, catalog_path) if args.command in ('install', 'reset') else text
-        catalog = bundled_catalog(args.timeout) if factory else discover(configuration, args)
-        verify_generated_catalog(catalog, args.timeout)
-        validate(catalog, 'discovered catalog')
-        generic = catalog.get(POLICY_METADATA, {}).get('generic_models', [])
-        if generic:
-            print(f'{len(generic)} models use generic defaults; context and reasoning limits remain unknown unless advertised.')
-        filled = catalog.get(POLICY_METADATA, {}).get('filled_prompts')
-        if filled:
-            for donor, slugs in filled['from'].items():
-                print(f'{len(slugs)} models had placeholder prompts; using Codex {filled["codex_version"]} {donor} prompt, made model-neutral.')
-        if args.dry_run:
-            if catalog_path.exists():
-                old = {m['slug'] for m in catalog_models(load_catalog(catalog_path), 'managed catalog')}
-            else:
-                old = set()
-            new = {m['slug'] for m in catalog['models']}
-            print(f'Added: {json.dumps(sorted(new - old))}\nRemoved: {json.dumps(sorted(old - new))}')
-            print('Dry run: no files changed')
-            return
-        if args.command in ('install', 'reset') and read_config(config_path)[0] != text:
-            raise PolicyError(f'configuration changed during discovery; rerun {args.command}')
-        rendered = render_catalog(catalog)
-        if args.command in ('generate', 'refresh') and catalog_path.exists() and catalog_path.read_text() == rendered:
-            # Scheduled refreshes must not restart the daemon under running sessions for nothing.
-            print(f'Catalog unchanged: {catalog_path}')
-            return
-        if factory:
-            write_config(catalog_path, catalog_path.read_text() if catalog_path.exists() else '', rendered)
-        else:
-            atomic_write(catalog_path, rendered)
-        if args.command in ('install', 'reset'):
-            write_config(config_path, text, new_config)
-            clear_model_cache(home)
-        if factory:
-            print('Restored bundled model IDs, metadata, and visibility; cleared exclusions and model cache.')
-        print(f'{args.command.capitalize()} complete: {catalog_path}')
-        if args.command in ('install', 'reset') or config.get('model_catalog_json') == str(catalog_path):
-            reload_picker(home, args.timeout, args.no_daemon_restart)
-        else:
-            print('Use install to configure Codex, or set model_catalog_json to this file.')
+    COMMANDS[args.command][0](CodexConfiguration(home, args), args)
 
 
 if __name__ == '__main__':
