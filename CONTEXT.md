@@ -23,6 +23,13 @@ belong in that connection's catalog.
 Information describing a model's name, capabilities, and behavior. The presence
 of an ID in the provider inventory alone does not establish these capabilities.
 
+**Mode**:
+Where Codex's model list comes from. **Live**: Codex fetches the provider's
+`model_catalog_url` itself. **Pinned**: Codex uses the proxy list saved by `pin`.
+**Factory**: Codex uses its built-in models, saved by `factory`. A
+`model_catalog_json` setting always wins over live mode. Live is the default the
+tool steers toward. Only `pin`, `factory`, and `live` change the mode.
+
 **Picker catalog**:
 The provider inventory enriched with model metadata and picker visibility.
 
@@ -33,7 +40,7 @@ compatibility defaults rather than another model's claimed capabilities.
 **Placeholder prompt**:
 A base prompt too short to be Codex instructions (under 2,000 characters), such as
 a proxy's one-line stub for non-OpenAI models. Codex has no fallback prompt, so the
-catalog replaces it with the installed Codex's bundled prompt for the same tool
+pinned catalog replaces it with the installed Codex's bundled prompt for the same tool
 setup, with the GPT identity removed. Capabilities still come from the provider.
 
 **Picker exclusion**:
